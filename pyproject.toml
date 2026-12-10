@@ -37,6 +37,9 @@ dev = [
     "ruff",
     "mypy",
 ]
+jax = [
+    "jax>=0.10.2",
+]
 
 [build-system]
 requires = ["hatchling"]

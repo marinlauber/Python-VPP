@@ -31,7 +31,8 @@ def _equilibrium(x, aero, hydro, tws, twa):
     return np.array([Fxh - Fxa, Fyh - Fya, Mxh - Mxa]) / RESID_SCALE
 
 
-def _solve_point(aero, hydro, tws, twa, phi_max, guesses, fallbacks=(), red_bounds=(0.5, 2.0)):
+def _solve_point(aero, hydro, tws, twa, phi_max, guesses, fallbacks=(), red_bounds=(0.5, 2.0),
+                 eq=None):
     """Find the fastest equilibrium at one (tws, twa) for the current sail set.
 
     Maximises boat speed over [vb, phi, leeway, flat, red] subject to force and
@@ -40,6 +41,8 @@ def _solve_point(aero, hydro, tws, twa, phi_max, guesses, fallbacks=(), red_boun
     as is fast.
     Every guess is tried and the fastest converged solution is kept; the
     fallback guesses are only tried if none of them converge.
+    eq is an optional (fun, jac) pair, fun(x, tws, twa) -> residual, that
+    replaces _equilibrium and gives SLSQP an exact Jacobian (see JaxMod).
 
     Returns
     -------
@@ -50,26 +53,43 @@ def _solve_point(aero, hydro, tws, twa, phi_max, guesses, fallbacks=(), red_boun
     bounds = [(0.0, None), (0.0, phi_max), (-2.0, 6.0), (FLAT_MIN, 1.0), red_bounds]
     lo = np.array([b[0] for b in bounds], dtype=float)
     hi = np.array([np.inf if b[1] is None else b[1] for b in bounds])
+    if eq is None:
+        args = (aero, hydro, tws, twa)
+        cons = {"type": "eq", "fun": _equilibrium, "args": args}
+        resid = _equilibrium
+        obj_jac = None
+    else:
+        args = (tws, twa)
+        cons = {"type": "eq", "fun": eq[0], "jac": eq[1], "args": args}
+        resid = eq[0]
+        obj_jac = _neg_vb_grad
     best = None
     for k, x0 in enumerate([*guesses, *fallbacks]):
         x0 = np.clip(x0, lo, hi)
         if k >= len(guesses) and best is not None:
             break
         sol = minimize(
-            lambda x: -x[0], x0, method="SLSQP", bounds=bounds,
-            constraints={"type": "eq", "fun": _equilibrium, "args": (aero, hydro, tws, twa)},
+            lambda x: -x[0], x0, method="SLSQP", bounds=bounds, jac=obj_jac,
+            constraints=cons,
             options={"maxiter": 300, "ftol": 1e-10},
         )
         if not sol.success:
             continue
-        if np.abs(_equilibrium(sol.x, aero, hydro, tws, twa)).max() > RESID_TOL:
+        if np.abs(resid(sol.x, *args)).max() > RESID_TOL:
             continue
         if best is None or sol.x[0] > best[0]:
             best = sol.x
     return best
 
 
-def _solve_row(yacht, tws, twa_range, n, phi_max, lim_up, lim_dn):
+def _neg_vb_grad(x):
+    """Gradient of the objective -vb."""
+    g = np.zeros_like(x)
+    g[0] = -1.0
+    return g
+
+
+def _solve_row(yacht, tws, twa_range, n, phi_max, lim_up, lim_dn, backend="numpy"):
     """Solve all TWAs for one TWS and sail set, warm-starting from the previous TWA.
 
     Creates its own AeroMod/HydroMod so there is no shared mutable state.
@@ -91,6 +111,10 @@ def _solve_row(yacht, tws, twa_range, n, phi_max, lim_up, lim_dn):
     red_bounds = (0.5, 2.0) if sail.up else (getattr(sail, "min_reef", 0.85), 1.0)
     # kites carry their own (lower) heel limit, ORC ~21.5 deg
     phi_max = min(phi_max, getattr(sail, "max_heel", phi_max))
+    eq = None
+    if backend == "jax":
+        from .JaxMod import _cached_equilibrium
+        eq = _cached_equilibrium(yacht, n)
 
     row = np.zeros((len(twa_range), 5))
     prev = None
@@ -106,7 +130,7 @@ def _solve_row(yacht, tws, twa_range, n, phi_max, lim_up, lim_dn):
             guesses.insert(0, prev)
         fallbacks = [np.array([3.5, 20.0, 3.0, 1.0, 2.0]), np.array([0.4 * tws, 5.0, 3.0, 1.0, 2.0])]
 
-        x = _solve_point(aero, hydro, tws, twa, phi_max, guesses, fallbacks, red_bounds)
+        x = _solve_point(aero, hydro, tws, twa, phi_max, guesses, fallbacks, red_bounds, eq)
         if x is None:
             logger.debug("No equilibrium for %s at TWS %.1f TWA %.1f",
                          sail.name, tws / KNOTS_TO_MPS, twa)
@@ -188,7 +212,7 @@ class VPP(object):
         # flag for later
         self.upToDate = True
 
-    def run(self, method="sequential", progress_callback=None):
+    def run(self, method="sequential", progress_callback=None, backend="numpy"):
         """
         Run the analysis for the given analysis range.
 
@@ -199,23 +223,38 @@ class VPP(object):
         Parameters
         ----------
         method
-            "sequential" (default) or "parallel" (multiprocessing across TWS and
-            sail sets, identical results). "iterative" and "5dof" are accepted
+            "sequential" (default), "parallel" (multiprocessing across TWS and
+            sail sets, identical results) or "batched" (every point of a sail
+            set solved at once by JaxSolver, needs the optional jax extra; a
+            different optimiser, so results can differ slightly). "iterative" and "5dof" are accepted
             as aliases of "sequential" for backward compatibility.
         progress_callback
             Optional callable(tws_index, tws_kts, n_tws) invoked after each
             TWS wind speed is completed (sequential only).
+        backend
+            "numpy" (default) or "jax": a jitted residual with exact Jacobians
+            (JaxMod, needs the optional jax extra), same equations. Ignored by
+            method="batched", which always uses JAX.
         """
         if method in ("iterative", "5dof"):
             method = "sequential"
-        if method not in ("sequential", "parallel"):
-            raise ValueError(f"Unknown method '{method}'. Use 'sequential' or 'parallel'.")
+        if method not in ("sequential", "parallel", "batched"):
+            raise ValueError(
+                f"Unknown method '{method}'. Use 'sequential', 'parallel' or 'batched'.")
+        if backend not in ("numpy", "jax"):
+            raise ValueError(f"Unknown backend '{backend}'. Use 'numpy' or 'jax'.")
+        if backend == "jax":
+            # the compiled residual freezes the yacht, rebuild it for every run
+            from .JaxMod import _cached_equilibrium
+            _cached_equilibrium.cache_clear()
 
         if not self.upToDate:
             raise RuntimeError("VPP run stop: no analysis set!")
 
         if method == "parallel":
-            return self._run_parallel()
+            return self._run_parallel(backend)
+        if method == "batched":
+            return self._run_batched()
 
         n_tws = len(self.tws_range)
         for i, tws in enumerate(self.tws_range):
@@ -223,21 +262,46 @@ class VPP(object):
             for n in range(self.Nsails):
                 self.store[i, :, n, :] = _solve_row(
                     self.yacht, tws, self.twa_range, n,
-                    self.phi_max, self.lim_up, self.lim_dn,
+                    self.phi_max, self.lim_up, self.lim_dn, backend,
                 )
             if progress_callback:
                 progress_callback(i, tws / KNOTS_TO_MPS, n_tws)
 
         logging.info("Optimization successful.")
 
-    def _run_parallel(self):
+    def _run_batched(self):
+        """Solve each sail set over the whole (TWS, TWA) grid in one JAX call."""
+        from .JaxSolver import make_batched_solver
+
+        tws, twa = np.meshgrid(self.tws_range, self.twa_range, indexing="ij")
+        for n in range(self.Nsails):
+            sail = self.yacht.sails[n + 1]
+            # same sail choice, reef range and heel limit as _solve_row
+            mask = (twa < self.lim_dn) if sail.up else (twa > self.lim_up)
+            red = (0.5, 2.0) if sail.up else (getattr(sail, "min_reef", 0.85), 1.0)
+            phi_max = min(self.phi_max, getattr(sail, "max_heel", self.phi_max))
+            self.store[:, :, n, :] = 0.0
+            m = int(mask.sum())
+            if m:
+                solve = make_batched_solver(self.yacht, n)
+                x, ok = solve(tws[mask], twa[mask], np.full(m, phi_max),
+                              np.full(m, red[0]), np.full(m, red[1]))
+                x, ok = np.array(x), np.array(ok)
+                x[:, 0] /= KNOTS_TO_MPS
+                x[~ok] = 0.0
+                self.store[:, :, n, :][mask] = x
+
+        logging.info("Batched optimization successful.")
+
+    def _run_parallel(self, backend="numpy"):
         """Run the row solver in parallel across TWS and sail sets."""
         work = [(i, n) for i in range(len(self.tws_range)) for n in range(self.Nsails)]
         with ProcessPoolExecutor() as pool:
             rows = pool.map(
                 _solve_row,
                 *zip(*[(self.yacht, self.tws_range[i], self.twa_range, n,
-                        self.phi_max, self.lim_up, self.lim_dn) for i, n in work])
+                        self.phi_max, self.lim_up, self.lim_dn, backend)
+                       for i, n in work])
             )
             for (i, n), row in zip(work, rows):
                 self.store[i, :, n, :] = row
